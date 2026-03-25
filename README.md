@@ -1,6 +1,3 @@
-
-
-
 ---
 
 ## PAML Species Tree File
