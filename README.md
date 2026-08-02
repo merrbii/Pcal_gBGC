@@ -188,7 +188,7 @@ def parse_rst(rst_file):
 
 
 def analyze_gene(anc_seq, der_seq):
-    """Polarize substitutions at 4-fold degenerate sites"""
+    """Polarize substitutions at fourfold-degenerate third-codon sites."""
     results = {
         'W_to_S': 0, 'S_to_W': 0,
         'W_to_W': 0, 'S_to_S': 0,
@@ -214,6 +214,10 @@ def analyze_gene(anc_seq, der_seq):
         if anc_codon in ('TAA', 'TAG', 'TGA'):
             continue
         if der_codon in ('TAA', 'TAG', 'TGA'):
+            continue
+
+        # Restrict to unchanged fourfold-degenerate codon family.
+        if anc_codon[:2] != der_codon[:2]:
             continue
 
         prefix = anc_codon[:2]
@@ -247,8 +251,6 @@ def analyze_gene(anc_seq, der_seq):
             results['S_to_S'] += 1
 
     return results
-
-
 # ---- MAIN ----
 TIP = "Pcal"
 ANCESTOR = "node #9"
@@ -257,7 +259,7 @@ PAML_DIR = sys.argv[1]
 # Header
 print('\t'.join([
     'gene_id', 'W_to_S', 'S_to_W', 'W_to_W', 'S_to_S',
-    'n_fourfold', 'b_stat', 'GC_star', 'GC3_obs'
+    'n_fourfold', 'b_stat', 'GC3_star', 'GC3_obs'
 ]))
 
 for gene_dir in sorted(os.listdir(PAML_DIR)):
@@ -312,6 +314,7 @@ for gene_dir in sorted(os.listdir(PAML_DIR)):
 
     except Exception as e:
         print(f"# ERROR {gene_dir}: {e}", file=sys.stderr)
+
 ```
 
 ```bash
@@ -345,163 +348,453 @@ done > og_to_pcal_mapping.tsv
 ## R Analysis
 
 ```r
+gene_file <- file.path("Data/Pcal_gene_CDS_master.tsv")
+gene <- readr::read_tsv(gene_file, show_col_types = FALSE)
 
-library(tidyverse)
-library(patchwork)
+################################################################################
+# Shared plotting helpers
+################################################################################
+summarise_by_rr_bin <- function(df, yvar) {
+  df %>%
+    dplyr::group_by(bin_rr, bin_rr_num) %>%
+    dplyr::summarise(
+      n = dplyr::n(),
+      mean_y = mean(.data[[yvar]], na.rm = TRUE),
+      sd_y = sd(.data[[yvar]], na.rm = TRUE),
+      se_y = sd_y / sqrt(n),
+      .groups = "drop"
+    )
+}
 
-# Load all three files
-pol     <- read_tsv("polarization_results.tsv")
-mapping <- read_tsv("og_to_pcal_mapping.tsv", col_names = c("gene_id", "Gene"))
 
-# load rr
-rr <- read_delim("finalRecombinationRateEstimates.250Kbwind.txt", col_names = T)
-rr <- rr[,c(1,11)]
-colnames(rr) <- c("window_name", "rr")
+make_raw_bin_plot <- function(df, yvar, ylab_expr, cor_obj, fill_col, panel_label,
+                              xlab = "binned CDS recombination rate (cM/Mb)",
+                              add_zero_line = FALSE) {
+  
+  p <- ggplot(df, aes(x = bin_rr, y = .data[[yvar]])) +
+    geom_quasirandom(
+      alpha = 0.2,
+      size = 1,
+      pch = 21,
+      stroke = 0,
+      fill = fill_col,
+      color = fill_col,
+      width = 1/6
+    ) +
+    geom_boxplot(
+      alpha = 0.2,
+      outlier.colour = NA,
+      width = 0.5,
+      lwd = 0.5,
+      color = "black"
+    ) +
+    geom_smooth(
+      method = "glm",
+      se = TRUE,
+      aes(x = as.numeric(bin_rr), y = .data[[yvar]], group = 1),
+      linewidth = 0.6,
+      alpha = 0.2,
+      color = "black",
+      fill = fill_col
+    ) +
+    scale_x_discrete(
+      name = xlab,
+      labels = rr_bin_labels
+    ) +
+    ylab(ylab_expr) +
+    theme_classic2() +
+    theme(
+      axis.text = element_text(face = "bold", size = 10),
+      legend.position = "none",
+      panel.border = element_rect(colour = "black", fill = NA, linewidth = 1)
+    ) +
+    annotate(
+      "text",
+      x = -Inf,
+      y = Inf,
+      hjust = -0.05,
+      vjust = 1.5,
+      fontface = "bold",
+      size = 3.2,
+      label = make_label(cor_obj)
+    ) +
+    ggtitle(panel_label)
+  
+  if (add_zero_line) {
+    p <- p + geom_hline(yintercept = 0, linetype = "dashed", color = "grey40")
+  }
+  
+  p
+}
 
-# load gene window names:
-genewid <- read_delim("genesPcal3.1.matching250windows.tmp.txt", col_names = F)
-colnames(genewid) <- c("Gene", "chr", "start", "end", "window_name")
+make_mean_bin_plot <- function(summary_df, raw_df, yvar, ylab_expr, cor_obj,
+                               line_col, fill_col, panel_label,
+                               xlab = "binned CDS recombination rate (cM/Mb)",
+                               add_zero_line = FALSE,
+                               add_line = TRUE) {
+  
+  p <- ggplot() +
+    geom_smooth(
+      data = raw_df,
+      method = "glm",
+      se = TRUE,
+      aes(x = as.numeric(bin_rr), y = .data[[yvar]], group = 1),
+      linewidth = 0.6,
+      alpha = 0.2,
+      color = "black",
+      fill = fill_col
+    ) +
+    geom_errorbar(
+      data = summary_df,
+      aes(x = bin_rr_num, ymin = mean_y - se_y, ymax = mean_y + se_y),
+      width = 0.12,
+      linewidth = 0.5,
+      color = "black"
+    )
+  
+  if (add_line) {
+    p <- p +
+      geom_line(
+        data = summary_df,
+        aes(x = bin_rr_num, y = mean_y),
+        linewidth = 0.8,
+        color = line_col
+      )
+  }
+  
+  p <- p +
+    geom_point(
+      data = summary_df,
+      aes(x = bin_rr_num, y = mean_y),
+      size = 2,
+      pch = 21,
+      stroke = 0.4,
+      color = line_col,
+      fill = line_col
+    ) +
+    scale_x_continuous(
+      name = xlab,
+      breaks = seq_along(rr_bin_labels),
+      labels = rr_bin_labels
+    ) +
+    ylab(ylab_expr) +
+    theme_classic2() +
+    theme(
+      axis.text = element_text(face = "bold", size = 10),
+      legend.position = "none",
+      panel.border = element_rect(colour = "black", fill = NA, linewidth = 1)
+    ) +
+    annotate(
+      "text",
+      x = -Inf,
+      y = Inf,
+      hjust = -0.05,
+      vjust = 1.5,
+      fontface = "bold",
+      size = 3.2,
+      label = make_label(cor_obj)
+    ) +
+    ggtitle(panel_label)
+  
+  if (add_zero_line) {
+    p <- p + geom_hline(yintercept = 0, linetype = "dashed", color = "grey40")
+  }
+  
+  p
+}
 
-merged2 <- merge(genewid, rr, by = "window_name")
+# Helper: individual gene/CDS-level observations
 
-rr      <- merged2 
-
-# Merge
-df <- pol %>%
-  inner_join(mapping, by = "gene_id") %>%
-  inner_join(rr, by = "Gene") %>%
-  filter(b_stat != "NA") %>%
-  mutate(b_stat  = as.numeric(b_stat),
-         GC_star = as.numeric(GC_star),
-         GC3_obs = as.numeric(GC3_obs))
-
-cat("Genes merged:", nrow(df), "\n")
-
-# ============================================
-# FIRST LOOK: distributions
-# ============================================
-
-cat("Mean b:", mean(df$b_stat, na.rm = TRUE), "\n")
-cat("Median b:", median(df$b_stat, na.rm = TRUE), "\n")
-cat("Total W->S:", sum(df$W_to_S), "\n")
-cat("Total S->W:", sum(df$S_to_W), "\n")
-cat("Global b:", sum(df$W_to_S) / (sum(df$W_to_S) + sum(df$S_to_W)), "\n")
-
-# ============================================
-# TEST 1: Global — is b different from 0.5?
-# ============================================
-
-binom.test(sum(df$W_to_S), sum(df$W_to_S) + sum(df$S_to_W), p = 0.5)
-
-# ============================================
-# TEST 2: b vs recombination rate (raw)
-# ============================================
-
-df_filt <- df %>% filter((W_to_S + S_to_W) >= 5)
-cat("Genes with >= 5 informative subs:", nrow(df_filt), "\n")
-
-cor.test(df_filt$b_stat, df_filt$rr, method = "spearman")
-
-# ============================================
-# TEST 3: Binned analysis
-# ============================================
-
-df_binned <- df %>%
-  filter(!is.na(rr)) %>%
-  mutate(bin.rr = cut(rr, breaks = c(-1, 0, 1, 5, 10, 15, 20, 200))) %>%
-  mutate(bin.rr = factor(as.character(bin.rr), 
-                         levels = c("(-1,0]", "(0,1]", "(1,5]", 
-                                    "(5,10]", "(10,15]", "(15,20]", 
-                                    "(20,200]"))) %>%
-  group_by(bin.rr) %>%
-  summarise(
-    mean_rr  = mean(rr),
-    total_WS = sum(W_to_S),
-    total_SW = sum(S_to_W),
-    b_pooled = total_WS / (total_WS + total_SW),
-    n_genes  = n(),
-    .groups  = "drop"
+make_raw_point_plot <- function(
+    df,
+    yvar,
+    ylab_expr,
+    cor_obj,
+    point_col = "grey40",
+    panel_label
+) {
+  
+  label_cor <- paste0(
+    "\u03c1 = ",
+    signif(cor_obj$rho, 2),
+    "; p ",
+    format_p_plain(cor_obj$p)
   )
+  
+  ggplot(
+    df,
+    aes(
+      x = CDS_RR_cM_Mb,
+      y = .data[[yvar]]
+    )
+  ) +
+    geom_point(
+      alpha = 0.20,
+      size = 0.8,
+      color = point_col
+    ) +
+    geom_smooth(
+      method = "lm",
+      formula = y ~ x,
+      se = TRUE,
+      color = "black",
+      linewidth = 0.8
+    ) +
+    theme_classic2() +
+    labs(
+      x = "CDS recombination rate (cM/Mb)",
+      y = ylab_expr
+    ) +
+    theme(
+      axis.text = element_text(face = "bold", size = 10),
+      axis.title = element_text(size = 10, face = "bold"),
+      panel.border = element_rect(
+        colour = "black",
+        fill = NA,
+        linewidth = 1
+      )
+    ) +
+    annotate(
+      "text",
+      x = -Inf,
+      y = Inf,
+      hjust = -0.05,
+      vjust = 1.5,
+      fontface = "bold",
+      size = 3.2,
+      label = label_cor
+    ) +
+    ggtitle(panel_label)
+}
 
-print(df_binned, n = 10)
+################################################################################
+# Prepare data for plotting
+################################################################################
 
-# ============================================
-# TEST 4: GC* vs recombination rate (raw)
-# ============================================
+gene_gc <- gene %>%
+  dplyr::filter(
+    !is.na(CDS_RR_cM_Mb),
+    !is.na(GC3_star),
+    !is.na(GC3_obs),
+    is.finite(CDS_RR_cM_Mb),
+    is.finite(GC3_star),
+    is.finite(GC3_obs),
+    n_fourfold >= 50,
+    directional_subs >= 5
+  ) %>%
+  make_rr_bins("CDS_RR_cM_Mb")
 
-df_gc <- df_filt %>% filter(!is.na(GC_star))
-cor.test(df_gc$GC_star, df_gc$rr, method = "spearman")
+cor_gc3star      <- safe_spearman(gene_gc$CDS_RR_cM_Mb, gene_gc$GC3_star)
+cor_gc3obs       <- safe_spearman(gene_gc$CDS_RR_cM_Mb, gene_gc$GC3_obs)
+cor_gc3_obs_star <- safe_spearman(gene_gc$GC3_obs, gene_gc$GC3_star)
 
-# ============================================
-# Make figure 3
-# ============================================
+gc_cor_table <- tibble::tibble(
+  comparison = c(
+    "CDS_RR_vs_GC3_star",
+    "CDS_RR_vs_GC3_obs",
+    "GC3_obs_vs_GC3_star"
+  ),
+  n = c(
+    cor_gc3star$n,
+    cor_gc3obs$n,
+    cor_gc3_obs_star$n
+  ),
+  rho = c(
+    cor_gc3star$rho,
+    cor_gc3obs$rho,
+    cor_gc3_obs_star$rho
+  ),
+  p_value = c(
+    cor_gc3star$p,
+    cor_gc3obs$p,
+    cor_gc3_obs_star$p
+  )
+)
 
-library(ggbeeswarm)
-library(ggpubr)
-library(grid)
+readr::write_tsv(
+  gc_cor_table,
+  file.path(tab_dir, "Figure3_GC3_correlations_no_b.tsv")
+)
 
-# Prepare binned data with raw points
-df.bin.bgc <- df %>%
-  filter(!is.na(rr)) %>%
-  mutate(bin.rr = cut(rr, breaks = c(-1, 0, 1, 5, 10, 15, 20, 200))) %>%
-  mutate(bin.rr = factor(as.character(bin.rr),
-                         levels = c("(-1,0]", "(0,1]", "(1,5]",
-                                    "(5,10]", "(10,15]", "(15,20]",
-                                    "(20,200]")))
+wilcox_gc3 <- wilcox.test(gene_gc$GC3_star, gene_gc$GC3_obs, paired = TRUE)
 
-# ---- Panel A: b statistic ----
+gc3_wilcox_table <- tibble::tibble(
+  test = "paired Wilcoxon GC3_star_vs_GC3_obs",
+  n = nrow(gene_gc),
+  p_value = wilcox_gc3$p.value,
+  statistic = unname(wilcox_gc3$statistic),
+  median_GC3_star = median(gene_gc$GC3_star, na.rm = TRUE),
+  median_GC3_obs = median(gene_gc$GC3_obs, na.rm = TRUE),
+  median_delta_GC3 = median(gene_gc$GC3_star - gene_gc$GC3_obs, na.rm = TRUE)
+)
 
-p5.bin <- ggplot(df.bin.bgc %>% filter((W_to_S + S_to_W) >= 5), 
-                 aes(x = bin.rr, y = b_stat)) +
-  geom_quasirandom(alpha = .2, size = 1, pch = 21, stroke = 0, 
-                   fill = "#D6604D", color = "#D6604D", width = 1/6) +
-  geom_boxplot(alpha = .2, outlier.colour = NA, width = .5, 
-               lwd = .5, color = "black") +
-  geom_smooth(method = "glm", se = TRUE, 
-              aes(x = as.numeric(bin.rr), y = b_stat), 
-              size = .6, alpha = .2, color = "black", fill = "#D6604D") +
-  geom_hline(yintercept = 0.5, linetype = "dashed", color = "grey40") +
-  ylab(expression(italic(b))) +
-  scale_x_discrete(name = "binned recombination rate (cM/Mb)", 
-                   labels = c("0", "1", "5", "10", "15", "20", ">20")) +
+readr::write_tsv(
+  gc3_wilcox_table,
+  file.path(tab_dir, "Figure3_GC3star_vs_GC3obs_wilcoxon.tsv")
+)
+
+################################################################################
+# 10A. Raw binned GC3 plots
+################################################################################
+
+p_gc3star_bin <- make_raw_bin_plot(
+  df = gene_gc,
+  yvar = "GC3_star",
+  ylab_expr = expression(GC3^"*"),
+  cor_obj = cor_gc3star,
+  fill_col = "#D6604D",
+  panel_label = "A"
+)
+
+p_gc3obs_bin <- make_raw_bin_plot(
+  df = gene_gc,
+  yvar = "GC3_obs",
+  ylab_expr = "Observed GC3",
+  cor_obj = cor_gc3obs,
+  fill_col = "#4393C3",
+  panel_label = "B"
+)
+
+label_gc3_eq <- paste0(
+  "\u03c1 = ",
+  signif(cor_gc3_obs_star$rho, 2),
+  "; p ",
+  format_p_plain(cor_gc3_obs_star$p)
+)
+
+p_gc3_equilibrium <- ggplot(gene_gc, aes(x = GC3_obs, y = GC3_star)) +
+  geom_point(alpha = 0.25, size = 1, color = "grey40") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey40") +
   theme_classic2() +
-  theme(axis.text = element_text(face = "bold", size = 10),
-        axis.title.y = element_text(angle = 0, vjust = .5),
-        legend.position = "none",
-        panel.border = element_rect(colour = "black", fill = NA, linewidth = 1)) +
-  annotation_custom(grobTree(textGrob(
-    expression(paste(italic(rho), " = 0.073; ", italic(p), " = 1.7e-07")), 
-    x = 0.2, y = 0.95, hjust = 0,
-    gp = gpar(col = "black", fontsize = 10, fontface = "bold")))) + 
-  ggtitle("A")
+  labs(
+    x = "Observed GC3",
+    y = expression(GC3^"*")
+  ) +
+  theme(
+    axis.text = element_text(face = "bold", size = 10),
+    axis.title = element_text(size = 10, face = "bold"),
+    panel.border = element_rect(colour = "black", fill = NA, linewidth = 1)
+  ) +
+  annotate(
+    "text",
+    x = -Inf,
+    y = Inf,
+    hjust = -0.05,
+    vjust = 1.5,
+    fontface = "bold",
+    size = 3.2,
+    label = label_gc3_eq
+  ) +
+  ggtitle("C")
 
-# ---- Panel B: GC* ----
+Figure3_gc <- egg::ggarrange(
+  p_gc3star_bin,
+  p_gc3obs_bin,
+  p_gc3_equilibrium,
+  nrow = 1
+)
 
-p6.bin <- ggplot(df.bin.bgc %>% filter(!is.na(GC_star), (W_to_S + S_to_W) >= 5), 
-                 aes(x = bin.rr, y = GC_star)) +
-  geom_quasirandom(alpha = .2, size = 1, pch = 21, stroke = 0, 
-                   fill = "#D6604D", color = "#D6604D", width = 1/6) +
-  geom_boxplot(alpha = .2, outlier.colour = NA, width = .5, 
-               lwd = .5, color = "black") +
-  geom_smooth(method = "glm", se = TRUE, 
-              aes(x = as.numeric(bin.rr), y = GC_star), 
-              size = .6, alpha = .2, color = "black", fill = "#D6604D") +
-  ylab("GC*") +
-  scale_x_discrete(name = "binned recombination rate (cM/Mb)", 
-                   labels = c("0", "1", "5", "10", "15", "20", ">20")) +
-  theme_classic2() +
-  theme(axis.text = element_text(face = "bold", size = 10),
-        axis.title.y = element_text(angle = 0, vjust = .5),
-        legend.position = "none",
-        panel.border = element_rect(colour = "black", fill = NA, linewidth = 1)) +
-  annotation_custom(grobTree(textGrob(
-    expression(paste(italic(rho), " = 0.21; ", italic(p), " < 2.2e-16")), 
-    x = 0.2, y = 0.95, hjust = 0,
-    gp = gpar(col = "black", fontsize = 10, fontface = "bold")))) + 
-  ggtitle("B")
+Figure3_gc
 
-# ---- Combine ----
-egg::ggarrange(p5.bin, p6.bin, nrow = 1)
+ggsave(
+  filename = file.path(fig_dir, "Figure3_GC3_no_b_revised.pdf"),
+  plot = Figure3_gc,
+  width = 9,
+  height = 3,
+  device = cairo_pdf
+)
+
+################################################################################
+# Supplementary figure: individual CDS-level GC3 observations
+################################################################################
+
+p_gc3star_raw <- make_raw_point_plot(
+  df = gene_gc,
+  yvar = "GC3_star",
+  ylab_expr = expression(GC3^"*"),
+  cor_obj = cor_gc3star,
+  point_col = "#D6604D",
+  panel_label = "A"
+)
+
+p_gc3obs_raw <- make_raw_point_plot(
+  df = gene_gc,
+  yvar = "GC3_obs",
+  ylab_expr = "Observed GC3",
+  cor_obj = cor_gc3obs,
+  point_col = "#4393C3",
+  panel_label = "B"
+)
+
+Supplementary_Figure_gc3_raw <- egg::ggarrange(
+  p_gc3star_raw,
+  p_gc3obs_raw,
+  nrow = 1
+)
+
+Supplementary_Figure_gc3_raw
+
+ggsave(
+  filename = file.path(
+    fig_dir,
+    "Supplementary_Figure_CDS_RR_GC3_individual_points.pdf"
+  ),
+  plot = Supplementary_Figure_gc3_raw,
+  width = 6,
+  height = 3,
+  device = cairo_pdf
+)
+
+################################################################################
+# 10B. Mean ± SE GC3 plots + smoother from raw data
+################################################################################
+
+gc3star_bin_summary <- summarise_by_rr_bin(gene_gc, "GC3_star")
+gc3obs_bin_summary  <- summarise_by_rr_bin(gene_gc, "GC3_obs")
+
+p_gc3star_mean <- make_mean_bin_plot(
+  summary_df = gc3star_bin_summary,
+  raw_df = gene_gc,
+  yvar = "GC3_star",
+  ylab_expr = expression(GC3^"*"),
+  cor_obj = cor_gc3star,
+  line_col = "#D6604D",
+  fill_col = "#D6604D",
+  panel_label = "A",
+  add_line = FALSE
+)
+
+p_gc3obs_mean <- make_mean_bin_plot(
+  summary_df = gc3obs_bin_summary,
+  raw_df = gene_gc,
+  yvar = "GC3_obs",
+  ylab_expr = "Observed GC3",
+  cor_obj = cor_gc3obs,
+  line_col = "#4393C3",
+  fill_col = "#4393C3",
+  panel_label = "B",
+  add_line = FALSE
+)
+
+p_gc3_equilibrium_mean <- p_gc3_equilibrium + ggtitle("C")
+
+Figure3_gc_mean <- egg::ggarrange(
+  p_gc3star_mean,
+  p_gc3obs_mean,
+  p_gc3_equilibrium_mean,
+  nrow = 1
+)
+
+Figure3_gc_mean
+
+ggsave(
+  filename = file.path(fig_dir, "Figure3_GC3_no_b_mean_SE_with_smooth.pdf"),
+  plot = Figure3_gc_mean,
+  width = 9,
+  height = 3,
+  device = cairo_pdf
+)
+
 
         
 dev.print(pdf, "~/sciebo/Postdoc/collabs/pogo/Pcal3.1/linkageMapping/analyses/gBGC/Figure3_gBGC.pdf", height=3, width=6.5)
